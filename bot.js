@@ -10,9 +10,10 @@ const {
 } = require("discord.js");
 
 const {
-  DISCORD_TOKEN, TRIAL_URL, PRICE_AFTER_TRIAL = "[PRICE]",
-  TRIAL_LABEL = "Start My 2-Day Free Trial",
-  TRIAL_URL_2, TRIAL_LABEL_2 = "Start Free Trial (Option 2)",
+  DISCORD_TOKEN, TRIAL_URL,
+  PRICE_AFTER_TRIAL = "$175/month (Monthly) or $55/week (Weekly)",
+  TRIAL_LABEL = "Monthly $175/mo · 2 Days Free",
+  TRIAL_URL_2, TRIAL_LABEL_2 = "Weekly $55/wk · 2 Days Free",
   AD_INVITE_CODE, PAID_ROLE_ID, WELCOME_CHANNEL_ID, STAFF_CHANNEL_ID,
 } = process.env;
 
@@ -47,7 +48,10 @@ function trialMessage(member) {
       "Want everything? Start a **2-day free trial** of the paid group:\n" +
       "• Every pick with the reasoning and unit size\n" +
       "• Access to the private member channels\n\n" +
-      `_2 days free, then ${PRICE_AFTER_TRIAL}. Cancel before the trial ends and you won't be charged._\n\n` +
+      "**Pick your plan (both start with 2 days free):**\n" +
+      "📅 **Monthly:** $175/month after the trial\n" +
+      "🗓️ **Weekly:** $55/week after the trial\n\n" +
+      "_Cancel before the 2 days end and you won't be charged._\n\n" +
       "Questions? Just reply to this message."
     );
   const row = new ActionRowBuilder().addComponents(
