@@ -45,8 +45,7 @@ function trialMessage(member) {
       "• Every pick with the reasoning and unit size\n" +
       "• Access to the private member channels\n\n" +
       `_2 days free, then ${PRICE_AFTER_TRIAL}. Cancel before the trial ends and you won't be charged._\n\n` +
-      "Questions? Just reply to this message.\n\n" +
-      "21+ only. For entertainment purposes. Gambling problem? Call 1-800-GAMBLER."
+      "Questions? Just reply to this message."
     );
   const row = new ActionRowBuilder().addComponents(
     new ButtonBuilder().setLabel(TRIAL_LABEL.slice(0, 80)).setStyle(ButtonStyle.Link).setURL(TRIAL_URL)
