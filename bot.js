@@ -113,7 +113,11 @@ client.on("guildMemberAdd", async (member) => {
 // One thread per member in the staff channel. The member's user ID is in the
 // thread name, so the bot finds it again after restarts without a database.
 async function getThread(user, create = true) {
-  const staff = await client.channels.fetch(STAFF_CHANNEL_ID).catch(() => null);
+  const staff = await client.channels.fetch(STAFF_CHANNEL_ID).catch((e) => {
+    console.error(`[inbox] Can't open STAFF_CHANNEL_ID ${STAFF_CHANNEL_ID}: ${e.message}. ` +
+      "Check the ID, and add the bot to the private channel's permissions.");
+    return null;
+  });
   if (!staff) return null;
   const tag = `(${user.id})`;
   const active = await staff.threads.fetchActive().catch(() => null);
@@ -124,20 +128,27 @@ async function getThread(user, create = true) {
     if (thread) await thread.setArchived(false).catch(() => {});
   }
   if (!thread && create) {
+    // Public thread inside the private staff channel: every staff member who can see
+    // the channel sees every conversation, with no extra permissions needed.
     thread = await staff.threads.create({
       name: `${user.username} ${tag}`.slice(0, 100),
-      type: ChannelType.PrivateThread,
+      type: ChannelType.PublicThread,
       autoArchiveDuration: 10080,
       reason: "DM conversation",
-    }).catch(() => staff.threads.create({ name: `${user.username} ${tag}`.slice(0, 100), autoArchiveDuration: 10080 }));
+    }).catch((e) => {
+      console.error(`[inbox] Couldn't create a thread in #${staff.name}: ${e.message}. ` +
+        "Give the bot View Channel, Send Messages, Create Public Threads and Send Messages in Threads there.");
+      return null;
+    });
+    if (thread) console.log(`[inbox] Opened thread for ${user.tag}`);
   }
   return thread;
 }
 
 async function logToThread(user, text) {
-  if (!STAFF_CHANNEL_ID) return;
+  if (!STAFF_CHANNEL_ID) { console.warn("[inbox] STAFF_CHANNEL_ID is not set, so DM conversations aren't being copied."); return; }
   const thread = await getThread(user);
-  if (thread) await thread.send(text).catch(() => {});
+  if (thread) await thread.send(text).catch((e) => console.error(`[inbox] Couldn't post in thread: ${e.message}`));
 }
 
 client.on("messageCreate", async (msg) => {
@@ -148,6 +159,7 @@ client.on("messageCreate", async (msg) => {
     if (!STAFF_CHANNEL_ID) return;
     const files = [...msg.attachments.values()].map((a) => a.url);
     const body = (msg.content || "") + (files.length ? `\n${files.join("\n")}` : "");
+    if (!body) console.warn("[inbox] Got a DM with no text. Turn on Message Content Intent in the Developer Portal.");
     await logToThread(msg.author, `💬 **${msg.author.username}:** ${body || "(no text)"}`);
     return;
   }
@@ -174,6 +186,11 @@ client.on("messageCreate", async (msg) => {
 client.once("ready", async () => {
   for (const guild of client.guilds.cache.values()) await cacheInvites(guild);
   console.log(`Logged in as ${client.user.tag}`);
+  if (!STAFF_CHANNEL_ID) console.warn("[inbox] STAFF_CHANNEL_ID is not set.");
+  else {
+    const ch = await client.channels.fetch(STAFF_CHANNEL_ID).catch((e) => { console.error(`[inbox] Can't see staff channel: ${e.message}`); return null; });
+    if (ch) console.log(`[inbox] DM inbox ready: #${ch.name}`);
+  }
 });
 
 client.login(DISCORD_TOKEN);
