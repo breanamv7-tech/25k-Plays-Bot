@@ -11,6 +11,8 @@ const {
 
 const {
   DISCORD_TOKEN, TRIAL_URL, PRICE_AFTER_TRIAL = "[PRICE]",
+  TRIAL_LABEL = "Start My 2-Day Free Trial",
+  TRIAL_URL_2, TRIAL_LABEL_2 = "Start Free Trial (Option 2)",
   AD_INVITE_CODE, PAID_ROLE_ID, WELCOME_CHANNEL_ID, STAFF_CHANNEL_ID,
 } = process.env;
 
@@ -46,11 +48,15 @@ function trialMessage(member) {
       "Questions? Just reply to this message.\n\n" +
       "21+ only. For entertainment purposes. Gambling problem? Call 1-800-GAMBLER."
     );
-  const button = new ButtonBuilder()
-    .setLabel("Start My 2-Day Free Trial")
-    .setStyle(ButtonStyle.Link)
-    .setURL(TRIAL_URL);
-  return { embeds: [embed], components: [new ActionRowBuilder().addComponents(button)] };
+  const row = new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setLabel(TRIAL_LABEL.slice(0, 80)).setStyle(ButtonStyle.Link).setURL(TRIAL_URL)
+  );
+  if (TRIAL_URL_2) {
+    row.addComponents(
+      new ButtonBuilder().setLabel(TRIAL_LABEL_2.slice(0, 80)).setStyle(ButtonStyle.Link).setURL(TRIAL_URL_2)
+    );
+  }
+  return { embeds: [embed], components: [row] };
 }
 
 const inviteUses = new Map(); // invite code -> use count
