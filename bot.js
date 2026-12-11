@@ -16,6 +16,9 @@ const {
   AD_INVITE_CODE, PAID_ROLE_ID, WELCOME_CHANNEL_ID, STAFF_CHANNEL_ID,
 } = process.env;
 
+// Accepts one role ID or several separated by commas (e.g. monthly,weekly)
+const PAID_ROLE_IDS = (PAID_ROLE_ID || "").split(",").map((x) => x.trim()).filter(Boolean);
+
 if (!DISCORD_TOKEN || !TRIAL_URL) {
   console.error("Missing DISCORD_TOKEN or TRIAL_URL in .env");
   process.exit(1);
@@ -88,7 +91,7 @@ client.on("guildMemberAdd", async (member) => {
   setTimeout(async () => {
     const fresh = await member.fetch().catch(() => null);
     if (!fresh) return;                                         // left already
-    if (PAID_ROLE_ID && fresh.roles.cache.has(PAID_ROLE_ID)) return; // already paying
+    if (PAID_ROLE_IDS.some((id) => fresh.roles.cache.has(id))) return; // already paying (monthly or weekly)
     try {
       await fresh.send(trialMessage(fresh));
       console.log(`[dm] trial offer sent to ${fresh.user.tag}`);
