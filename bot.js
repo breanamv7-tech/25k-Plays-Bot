@@ -17,7 +17,7 @@ const {
   TRIAL_LABEL = "Monthly $175/mo · 2 Days Free",
   TRIAL_URL_2, TRIAL_LABEL_2 = "Weekly $55/wk · 2 Days Free",
   AD_INVITE_CODE, PAID_ROLE_ID, WELCOME_CHANNEL_ID, STAFF_CHANNEL_ID,
-  DAYPASS_URL, DAYPASS_PRICE = "$6.99", DAYPASS_ROLE_ID,
+  DAYPASS_URL, DAYPASS_PRICE = "$6.99", DAYPASS_REGULAR_PRICE = "$10", DAYPASS_ROLE_ID,
   TRIAL_FOLLOWUP_HOURS = "48",
   DATA_DIR = "./data",
 } = process.env;
@@ -100,14 +100,14 @@ function dayPassMessage(member) {
     .setTitle("Welcome to J25k Picks 👋")
     .setDescription(
       `Hey ${member.user.username}, you're in. Free picks are posted in the free channels.\n\n` +
-      `Want today's full card? Grab a **day pass for ${DAYPASS_PRICE}**:\n` +
+      `Want today's full card? Grab a **day pass for ${DAYPASS_PRICE}** (normally ~~${DAYPASS_REGULAR_PRICE}~~):\n` +
       "• Every pick for the day with the reasoning and unit size\n" +
       "• 24 hours of access to the private member channels\n\n" +
       "_One-time payment. No subscription._\n\n" +
       "Questions? Just reply to this message."
     );
   const row = new ActionRowBuilder().addComponents(
-    new ButtonBuilder().setLabel(`Get a Day Pass · ${DAYPASS_PRICE}`.slice(0, 80)).setStyle(ButtonStyle.Link).setURL(DAYPASS_URL)
+    new ButtonBuilder().setLabel(`Day Pass ${DAYPASS_PRICE} (reg. ${DAYPASS_REGULAR_PRICE})`.slice(0, 80)).setStyle(ButtonStyle.Link).setURL(DAYPASS_URL)
   );
   return { embeds: [embed], components: [row] };
 }
