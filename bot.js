@@ -207,9 +207,14 @@ client.on("inviteDelete", (inv) => inviteUses.delete(inv.code));
 
 client.on("guildMemberAdd", async (member) => {
   if (member.user.bot) return;
+  console.log(`[join] ${member.user.tag} joined, checking which invite they used...`);
 
   let usedCode = null;
-  const invites = await member.guild.invites.fetch().catch(() => null);
+  // Time-limited so a slow invite lookup can never block the offer.
+  const invites = await Promise.race([
+    member.guild.invites.fetch(),
+    new Promise((_, rej) => setTimeout(() => rej(new Error("timed out after 10s")), 10_000)),
+  ]).catch((e) => { console.warn(`[join] Couldn't read invites: ${e.message}`); return null; });
   if (invites) {
     invites.forEach((inv) => { if (inv.uses > (inviteUses.get(inv.code) || 0)) usedCode = inv.code; });
     invites.forEach((inv) => inviteUses.set(inv.code, inv.uses));
@@ -636,6 +641,13 @@ function startWhopServer() {
 }
 
 /* ---------------- start ---------------- */
+
+// Connection health, so the logs show if Discord drops the bot.
+client.on(Events.ShardDisconnect, (e) => console.warn(`[gateway] Disconnected from Discord (code ${e?.code})`));
+client.on(Events.ShardReconnecting, () => console.warn("[gateway] Reconnecting to Discord..."));
+client.on(Events.ShardResume, () => console.log("[gateway] Reconnected"));
+client.on(Events.Error, (e) => console.error("[gateway] Error:", e.message));
+process.on("unhandledRejection", (e) => console.error("[error]", e?.message || e));
 
 client.once(Events.ClientReady, async () => {
   for (const guild of client.guilds.cache.values()) await cacheInvites(guild);
