@@ -4,6 +4,7 @@
 // 3) Organic members who haven't bought a day pass (or a plan) 48 hours later get the 2-day free trial offer.
 // 4) Every DM a member sends the bot shows up in a private staff channel, one thread per member.
 // 5) Anything staff type in that thread is sent back to the member as a DM from the bot.
+// 6) Optional: Whop webhooks report real charges, failed payments, cancellations and revenue.
 
 require("dotenv").config();
 const {
@@ -19,11 +20,17 @@ const {
   AD_INVITE_CODE, PAID_ROLE_ID, WELCOME_CHANNEL_ID, STAFF_CHANNEL_ID,
   DAYPASS_URL, DAYPASS_PRICE = "$6.99", DAYPASS_REGULAR_PRICE = "$10", DAYPASS_ROLE_ID,
   TRIAL_FOLLOWUP_HOURS = "48",
+  METRICS_CHANNEL_ID, REPORT_TIMEZONE = "America/Denver", REPORT_TIME = "23:55",
   DATA_DIR = "./data",
+  WHOP_WEBHOOK_SECRET, WHOP_API_KEY, WHOP_ALERTS = "on",
+  WHOP_MONTHLY_IDS, WHOP_WEEKLY_IDS, WHOP_DAYPASS_IDS,
+  PORT = "3000",
 } = process.env;
 
 const fs = require("fs");
 const path = require("path");
+const http = require("http");
+const crypto = require("crypto");
 const FOLLOWUP_MS = Number(TRIAL_FOLLOWUP_HOURS) * 60 * 60 * 1000;
 
 // Accepts one role ID or several separated by commas (e.g. monthly,weekly)
@@ -49,6 +56,28 @@ function saveStore() {
   } catch (e) { console.error("[store] Couldn't save:", e.message); }
 }
 function rec(id) { return (store[id] ||= {}); }
+
+/* ---------------- daily metrics ---------------- */
+
+const METRICS_FILE = path.join(DATA_DIR, "metrics.json");
+let metrics = { days: {}, lastReported: null };
+try { metrics = JSON.parse(fs.readFileSync(METRICS_FILE, "utf8")); metrics.days ||= {}; } catch {}
+function saveMetrics() {
+  try {
+    const tmp = METRICS_FILE + ".tmp";
+    fs.writeFileSync(tmp, JSON.stringify(metrics));
+    fs.renameSync(tmp, METRICS_FILE);
+  } catch (e) { console.error("[metrics] Couldn't save:", e.message); }
+}
+function dayKey(ts = Date.now()) {
+  // YYYY-MM-DD in the report timezone
+  return new Intl.DateTimeFormat("en-CA", { timeZone: REPORT_TIMEZONE, year: "numeric", month: "2-digit", day: "2-digit" }).format(ts);
+}
+function bump(field, n = 1) {
+  const d = (metrics.days[dayKey()] ||= {});
+  d[field] = (d[field] || 0) + n;
+  saveMetrics();
+}
 
 const client = new Client({
   intents: [
@@ -114,13 +143,37 @@ function dayPassMessage(member) {
 
 const hasAnyRole = (member, ids) => ids.some((id) => id && member.roles.cache.has(id));
 
+const METRIC_FOR = { "trial offer": "trialSent", "day pass offer": "daypassSent", "48h trial follow-up": "followupSent" };
+
 // DM a member; if their DMs are closed, optionally post in the welcome channel instead.
+// One line in the #dm-inbox channel each time an offer goes out (or can't be delivered).
+// Turn off with INBOX_OFFER_LOG=off. Replies still open a thread like before.
+const OFFER_TEXT = {
+  "trial offer": "📤 **2-day free trial** sent",
+  "day pass offer": `📤 **${DAYPASS_PRICE} day pass** sent`,
+  "48h trial follow-up": "📤 **48h follow-up (2-day free trial)** sent",
+};
+async function logOfferToInbox(member, label, delivered) {
+  if (!STAFF_CHANNEL_ID || process.env.INBOX_OFFER_LOG === "off") return;
+  const staff = await client.channels.fetch(STAFF_CHANNEL_ID).catch(() => null);
+  if (!staff) return;
+  const src = store[member.id]?.source === "ad" ? "ad invite" : "organic join";
+  const line = delivered
+    ? `${OFFER_TEXT[label] || `📤 ${label} sent`} to ${member} · ${member.user.username} (${src})`
+    : `🔒 ${member} · ${member.user.username} has DMs off, so the ${label} wasn't delivered (${src})`;
+  await staff.send({ content: line, allowedMentions: { parse: [] } }).catch((e) => console.error(`[inbox] Couldn't log offer: ${e.message}`));
+}
+
 async function sendOffer(member, payload, label, fallbackToChannel = true) {
   try {
     await member.send(payload);
     console.log(`[dm] ${label} sent to ${member.user.tag}`);
+    bump(METRIC_FOR[label] || "otherSent");
+    await logOfferToInbox(member, label, true);
     return true;
   } catch {
+    bump("dmsClosed");
+    await logOfferToInbox(member, label, false);
     if (fallbackToChannel) {
       const ch = member.guild.channels.cache.get(WELCOME_CHANNEL_ID);
       if (ch) await ch.send({ content: `${member}`, ...payload }).catch(() => {});
@@ -161,6 +214,7 @@ client.on("guildMemberAdd", async (member) => {
   const r = rec(member.id);
   r.joinedAt = Date.now();
   r.source = fromAd ? "ad" : "organic";
+  bump(fromAd ? "joinsAd" : "joinsOrganic");
   r.offers = [];
   delete r.boughtDayPass; delete r.trialFollowUpSent;
   saveStore();
@@ -186,13 +240,19 @@ client.on("guildMemberAdd", async (member) => {
 // Track day pass / plan purchases (Whop gives the role when they buy)
 client.on("guildMemberUpdate", (before, after) => {
   const gained = (id) => id && !before.roles.cache.has(id) && after.roles.cache.has(id);
+  const r = store[after.id];
+  const origin = !r ? "Other" : (r.offers || []).includes("trial-followup") ? "Followup" : r.source === "ad" ? "Ad" : "Organic";
   if (gained(DAYPASS_ROLE_ID)) {
     rec(after.id).boughtDayPass = true; saveStore();
-    console.log(`[buy] ${after.user.tag} bought a day pass`);
+    bump("daypassBought"); bump(`daypassFrom${origin}`);
+    console.log(`[buy] ${after.user.tag} bought a day pass (${origin})`);
   }
-  if (PAID_ROLE_IDS.some(gained)) {
+  const planIdx = PAID_ROLE_IDS.findIndex(gained);       // PAID_ROLE_ID order: monthly first, weekly second
+  if (planIdx !== -1) {
     rec(after.id).paid = true; saveStore();
-    console.log(`[buy] ${after.user.tag} started a plan`);
+    const plan = planIdx === 0 ? "Monthly" : planIdx === 1 ? "Weekly" : "Other";
+    bump(`plan${plan}`); bump(`planFrom${origin}`);
+    console.log(`[buy] ${after.user.tag} started ${plan} (${origin})`);
   }
 });
 
@@ -223,6 +283,81 @@ async function runFollowUps() {
     (r.offers ||= []).push("trial-followup");
   }
   saveStore();
+}
+
+/* ---------------- metrics report ---------------- */
+
+const pct = (a, b) => (b ? `${Math.round((a / b) * 100)}%` : "–");
+const usd = (cents) => `$${((cents || 0) / 100).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+function sumDays(keys) {
+  const t = {};
+  for (const k of keys) for (const [f, v] of Object.entries(metrics.days[k] || {})) t[f] = (t[f] || 0) + v;
+  return t;
+}
+function lastNDays(n) {
+  const out = [];
+  for (let i = 0; i < n; i++) out.push(dayKey(Date.now() - i * 86400000));
+  return [...new Set(out)];
+}
+function buildReport(title, m) {
+  const g = (f) => m[f] || 0;
+  const plans = g("planMonthly") + g("planWeekly") + g("planOther");
+  const e = new EmbedBuilder()
+    .setColor(0x22b866)
+    .setTitle(title)
+    .addFields(
+      { name: "👋 Joins", value:
+        `Ads: **${g("joinsAd")}**\nOrganic: **${g("joinsOrganic")}**`, inline: true },
+      { name: "📤 Offers sent", value:
+        `Trial (ads): **${g("trialSent")}**\nDay pass: **${g("daypassSent")}**\n48h trial follow-up: **${g("followupSent")}**\nDMs closed: ${g("dmsClosed")}`, inline: true },
+      { name: "💬 Conversations", value:
+        `New: **${g("newConversations")}**\nMessages: ${g("dmReplies")}`, inline: true },
+      { name: "🎟️ Day passes bought", value:
+        `Total: **${g("daypassBought")}**\nFrom day pass DM: ${g("daypassFromOrganic")}\nAd joiners: ${g("daypassFromAd")}\nOther: ${g("daypassFromOther") + g("daypassFromFollowup")}`, inline: true },
+      { name: "📅 Plans started (trials)", value:
+        `Total: **${plans}** (Monthly ${g("planMonthly")} · Weekly ${g("planWeekly")})\nFrom ads: ${g("planFromAd")}\nFrom 48h follow-up: ${g("planFromFollowup")}\nOrganic: ${g("planFromOrganic")} · Other: ${g("planFromOther")}`, inline: true },
+      { name: "📈 Conversion", value:
+        `Ad trial DM → plan: **${pct(g("planFromAd"), g("trialSent"))}**\n` +
+        `Day pass DM → day pass: **${pct(g("daypassFromOrganic"), g("daypassSent"))}**\n` +
+        `Follow-up → plan: **${pct(g("planFromFollowup"), g("followupSent"))}**`, inline: true },
+    );
+  if (WHOP_WEBHOOK_SECRET) {
+    const newPaid = g("paidNewMonthly") + g("paidNewWeekly") + g("paidNewOther");
+    e.addFields(
+      { name: "💵 Revenue (Whop)", value:
+        `Total: **${usd(g("revCents"))}**\nMonthly: ${usd(g("revMonthlyCents"))}\nWeekly: ${usd(g("revWeeklyCents"))}\nDay pass: ${usd(g("revDaypassCents"))}` +
+        (g("revOtherCents") ? `\nOther: ${usd(g("revOtherCents"))}` : ""), inline: true },
+      { name: "✅ Trial → paid (Whop)", value:
+        `New paying: **${newPaid}** (Monthly ${g("paidNewMonthly")} · Weekly ${g("paidNewWeekly")})\n` +
+        `From ads: ${g("paidFromAd")} · Follow-up: ${g("paidFromFollowup")}\nOrganic: ${g("paidFromOrganic")} · Unmatched: ${g("paidFromOther")}\n` +
+        `Renewals: ${g("renewals")} · Day pass charges: ${g("paidDaypass")}`, inline: true },
+      { name: "⚠️ Churn (Whop)", value:
+        `Failed payments: **${g("failed")}** (${usd(g("failedCents"))})\nTrial cancels: **${g("trialCancels")}**\nPaid cancels: ${g("paidCancels")}\nMemberships ended: ${g("ended")}`, inline: true },
+    );
+  }
+  return e.setFooter({ text: WHOP_WEBHOOK_SECRET
+    ? `"Plans started" = trial starts (Discord role). Whop numbers = real charges. Times: ${REPORT_TIMEZONE}`
+    : `Plans count when Whop gives the Monthly/Weekly role (trial start), not when the card is charged. Times: ${REPORT_TIMEZONE}` });
+}
+
+async function postReport(channelId, title, m) {
+  const ch = await client.channels.fetch(channelId).catch((e) => { console.error(`[metrics] Can't see METRICS_CHANNEL_ID: ${e.message}`); return null; });
+  if (ch) await ch.send({ embeds: [buildReport(title, m)] }).catch((e) => console.error(`[metrics] Couldn't post: ${e.message}`));
+}
+
+function localHM(ts = Date.now()) {
+  return new Intl.DateTimeFormat("en-GB", { timeZone: REPORT_TIMEZONE, hour: "2-digit", minute: "2-digit", hour12: false }).format(ts);
+}
+
+// Checked every minute: posts the daily report once, at REPORT_TIME in REPORT_TIMEZONE.
+async function maybeDailyReport() {
+  if (!METRICS_CHANNEL_ID) return;
+  const today = dayKey();
+  if (metrics.lastReported === today) return;
+  if (localHM() < REPORT_TIME) return;
+  metrics.lastReported = today; saveMetrics();
+  await postReport(METRICS_CHANNEL_ID, `📊 Daily report · ${today}`, metrics.days[today] || {});
+  console.log(`[metrics] Daily report posted for ${today}`);
 }
 
 /* ---------------- DM relay to staff channel ---------------- */
@@ -279,6 +414,17 @@ async function logToThread(user, text) {
 client.on("messageCreate", async (msg) => {
   if (msg.author.bot) return;
 
+  // Metrics commands, typed in the metrics channel: !today  !yesterday  !week  !month
+  if (METRICS_CHANNEL_ID && msg.channelId === METRICS_CHANNEL_ID && msg.content.startsWith("!")) {
+    const cmd = msg.content.trim().toLowerCase();
+    const day = 86400000;
+    if (cmd === "!today") return postReport(METRICS_CHANNEL_ID, `📊 Today so far · ${dayKey()}`, metrics.days[dayKey()] || {});
+    if (cmd === "!yesterday") { const k = dayKey(Date.now() - day); return postReport(METRICS_CHANNEL_ID, `📊 Yesterday · ${k}`, metrics.days[k] || {}); }
+    if (cmd === "!week") return postReport(METRICS_CHANNEL_ID, "📊 Last 7 days", sumDays(lastNDays(7)));
+    if (cmd === "!month") return postReport(METRICS_CHANNEL_ID, "📊 Last 30 days", sumDays(lastNDays(30)));
+    if (cmd === "!help") return msg.reply("Commands: `!today` `!yesterday` `!week` `!month`. The daily report posts automatically at " + REPORT_TIME + " (" + REPORT_TIMEZONE + ").");
+  }
+
   // Member -> bot DM: copy it into their staff thread
   if (msg.channel.type === ChannelType.DM) {
     if (!STAFF_CHANNEL_ID) return;
@@ -287,7 +433,9 @@ client.on("messageCreate", async (msg) => {
     if (!body) console.warn("[inbox] Got a DM with no text. Turn on Message Content Intent in the Developer Portal.");
     // Threads open only when someone replies. On their first reply, add a header for context.
     const existing = await getThread(msg.author, false);
+    bump("dmReplies");
     if (!existing) {
+      bump("newConversations");
       const thread = await getThread(msg.author, true);
       if (thread) await thread.send(
         `📩 **New reply from ${msg.author.username}** (<@${msg.author.id}>)\n` +
@@ -315,6 +463,164 @@ client.on("messageCreate", async (msg) => {
   }
 });
 
+/* ---------------- Whop webhooks (real payments) ---------------- */
+// Whop POSTs a signed event to https://<your-railway-domain>/whop/webhook.
+// Verification follows Whop's docs: HMAC-SHA256 over "{webhook-id}.{webhook-timestamp}.{raw body}",
+// key = the whole ws_... secret as UTF-8 text, header "webhook-signature: v1,<base64>".
+
+const WHOP_FILE = path.join(DATA_DIR, "whop.json");
+let whop = { seen: [], memberships: {} };
+try { whop = JSON.parse(fs.readFileSync(WHOP_FILE, "utf8")); whop.seen ||= []; whop.memberships ||= {}; } catch {}
+function saveWhop() {
+  try {
+    const tmp = WHOP_FILE + ".tmp";
+    fs.writeFileSync(tmp, JSON.stringify(whop));
+    fs.renameSync(tmp, WHOP_FILE);
+  } catch (e) { console.error("[whop] Couldn't save:", e.message); }
+}
+
+function verifyWhop(headers, raw) {
+  const id = headers["webhook-id"], ts = headers["webhook-timestamp"], sigHeader = headers["webhook-signature"];
+  if (!id || !ts || !sigHeader) return false;
+  if (Math.abs(Date.now() / 1000 - Number(ts)) > 300) return false; // older than 5 min = replay
+  const expected = crypto.createHmac("sha256", Buffer.from(WHOP_WEBHOOK_SECRET, "utf8"))
+    .update(`${id}.${ts}.${raw}`).digest("base64");
+  return String(sigHeader).split(" ").some((part) => {
+    const sig = part.startsWith("v1,") ? part.slice(3) : part;
+    const a = Buffer.from(sig), b = Buffer.from(expected);
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  });
+}
+
+// Whop sends money as {amount: "175.00", ...} on current versions; older versions may send a number.
+function dollars(v) {
+  if (v == null) return 0;
+  if (typeof v === "object") return parseFloat(v.amount) || 0;
+  return parseFloat(v) || 0;
+}
+const idList = (v) => (v || "").split(",").map((x) => x.trim()).filter(Boolean);
+const IDS = { Monthly: idList(WHOP_MONTHLY_IDS), Weekly: idList(WHOP_WEEKLY_IDS), Daypass: idList(WHOP_DAYPASS_IDS) };
+
+// Which offer a payment/membership is for: product or plan IDs if set, otherwise the price.
+function kindOf(productId, planId, amount) {
+  for (const [k, list] of Object.entries(IDS)) if (list.includes(productId) || list.includes(planId)) return k;
+  if (Math.abs(amount - 175) < 0.01) return "Monthly";
+  if (Math.abs(amount - 55) < 0.01) return "Weekly";
+  if (amount > 0 && amount <= 10) return "Daypass";
+  return "Other";
+}
+
+// Uses WHOP_API_KEY (Railway variable only) to find the member's Discord ID, so a sale can be
+// matched to "joined from ads" / "48h follow-up" / "organic".
+async function whopMembership(membershipId) {
+  if (!WHOP_API_KEY || !membershipId) return null;
+  try {
+    const res = await fetch(`https://api.whop.com/api/v1/memberships/${encodeURIComponent(membershipId)}`, {
+      headers: { Authorization: `Bearer ${WHOP_API_KEY}`, "Api-Version-Date": "2026-12-14" },
+    });
+    if (!res.ok) { console.error(`[whop] Membership lookup failed: HTTP ${res.status}`); return null; }
+    return await res.json();
+  } catch (e) { console.error("[whop] Membership lookup failed:", e.message); return null; }
+}
+function discordIdOf(m) {
+  const acc = (m?.external_accounts || []).find((a) => a.platform === "discord");
+  return acc ? String(acc.external_id).replace(/^discord_/, "") : null;
+}
+function originOf(discordId) {
+  const r = discordId && store[discordId];
+  if (!r) return "Other";
+  return (r.offers || []).includes("trial-followup") ? "Followup" : r.source === "ad" ? "Ad" : "Organic";
+}
+
+async function whopAlert(text) {
+  if (WHOP_ALERTS === "off" || !METRICS_CHANNEL_ID) return;
+  const ch = await client.channels.fetch(METRICS_CHANNEL_ID).catch(() => null);
+  if (ch) await ch.send(text).catch((e) => console.error(`[whop] Couldn't post alert: ${e.message}`));
+}
+const ORIGIN_TEXT = { Ad: "joined from ads", Followup: "after the 48h follow-up", Organic: "organic join", Other: "not matched to a Discord join" };
+
+async function handleWhopEvent(ev) {
+  const type = ev.type || ev.action;
+  const d = ev.data || {};
+  const membershipId = d.membership_id || d.membership?.id || (type?.startsWith("membership.") ? d.id : null);
+  const productId = d.product_id || d.product?.id;
+  const planId = d.variant_id || d.plan_id || d.plan?.id;
+  const mem = membershipId ? (whop.memberships[membershipId] ||= {}) : {};
+
+  if (type === "payment.succeeded") {
+    const amount = dollars(d.usd_total) || dollars(d.total) || dollars(d.final_amount) || dollars(d.subtotal);
+    if (amount <= 0) return; // $0 trial checkouts aren't revenue
+    const cents = Math.round(amount * 100);
+    const kind = kindOf(productId, planId, amount);
+    bump("revCents", cents);
+    bump(`rev${kind}Cents`, cents);
+    if (kind === "Daypass") { bump("paidDaypass"); saveWhop(); return; }
+
+    const membership = await whopMembership(membershipId);
+    const discordId = discordIdOf(membership);
+    // First paid charge on a membership we haven't seen paid = trial converted (or a new straight purchase).
+    const createdAt = Date.parse(membership?.created_at || "");
+    const isNew = !mem.paid && (d.billing_reason === "subscription_create" ||
+      (Number.isFinite(createdAt) && Date.now() - createdAt < 14 * 86400000));
+    mem.paid = true;
+    saveWhop();
+    if (!isNew) { bump("renewals"); return; }
+    const origin = originOf(discordId);
+    bump(`paidNew${kind === "Monthly" || kind === "Weekly" ? kind : "Other"}`);
+    bump(`paidFrom${origin}`);
+    if (discordId && store[discordId]) { store[discordId].charged = true; saveStore(); }
+    await whopAlert(`💰 **New paying member:** ${kind} · ${usd(cents)}${discordId ? ` · <@${discordId}>` : ""} (${ORIGIN_TEXT[origin]})`);
+  }
+
+  else if (type === "payment.failed") {
+    const amount = dollars(d.usd_total) || dollars(d.total) || dollars(d.final_amount) || dollars(d.subtotal);
+    bump("failed");
+    bump("failedCents", Math.round(amount * 100));
+    const reason = d.failure_message || d.decline_code || "no reason given";
+    await whopAlert(`⚠️ **Payment failed:** ${usd(Math.round(amount * 100))} (${reason})${d.user?.username ? ` · Whop user ${d.user.username}` : ""}`);
+  }
+
+  else if (type === "membership.updated" || type === "membership.activated") {
+    const status = d.status;
+    if (d.cancel_at_period_end && !mem.cancelFlagged) {
+      mem.cancelFlagged = true;
+      bump(status === "trialing" ? "trialCancels" : "paidCancels");
+      const membership = await whopMembership(membershipId);
+      const discordId = discordIdOf(membership);
+      await whopAlert(`🚪 **${status === "trialing" ? "Trial canceled" : "Subscription canceled"}**` +
+        `${discordId ? ` · <@${discordId}>` : ""}${d.product?.title ? ` · ${d.product.title}` : ""}. Access stays until the period ends.`);
+    }
+    if (d.cancel_at_period_end === false && mem.cancelFlagged) mem.cancelFlagged = false; // they un-canceled
+    if ((status === "canceled" || status === "expired") && !mem.ended) { mem.ended = true; bump("ended"); }
+    saveWhop();
+  }
+}
+
+function startWhopServer() {
+  const server = http.createServer((req, res) => {
+    if (req.method !== "POST" || !req.url.startsWith("/whop/webhook")) {
+      res.writeHead(200, { "content-type": "text/plain" }); return res.end("J25k bot is running");
+    }
+    let raw = "";
+    req.setEncoding("utf8");
+    req.on("data", (c) => { raw += c; if (raw.length > 1e6) req.destroy(); });
+    req.on("end", () => {
+      if (!verifyWhop(req.headers, raw)) {
+        console.warn("[whop] Rejected a webhook with a bad signature (check WHOP_WEBHOOK_SECRET).");
+        res.writeHead(401); return res.end("bad signature");
+      }
+      res.writeHead(200); res.end("ok"); // answer fast; Whop retries if we take > 5s
+      const id = req.headers["webhook-id"];
+      if (whop.seen.includes(id)) return; // Whop can send the same event twice
+      whop.seen.push(id); if (whop.seen.length > 1000) whop.seen = whop.seen.slice(-1000);
+      saveWhop();
+      let ev; try { ev = JSON.parse(raw); } catch { return; }
+      handleWhopEvent(ev).catch((e) => console.error("[whop] Error handling event:", e.message));
+    });
+  });
+  server.listen(Number(PORT), () => console.log(`[whop] Listening for Whop webhooks on port ${PORT} at /whop/webhook`));
+}
+
 /* ---------------- start ---------------- */
 
 client.once("ready", async () => {
@@ -325,11 +631,19 @@ client.once("ready", async () => {
   if (AD_INVITE_CODE && !DAYPASS_ROLE_ID) console.warn("[setup] DAYPASS_ROLE_ID is not set: the bot can't tell who bought a day pass.");
   runFollowUps();
   setInterval(runFollowUps, 10 * 60 * 1000);
+  if (METRICS_CHANNEL_ID) {
+    console.log(`[metrics] Daily report at ${REPORT_TIME} ${REPORT_TIMEZONE}. Type !today in the metrics channel any time.`);
+    setInterval(maybeDailyReport, 60 * 1000);
+  } else console.warn("[metrics] METRICS_CHANNEL_ID is not set, so no daily report.");
   if (!STAFF_CHANNEL_ID) console.warn("[inbox] STAFF_CHANNEL_ID is not set.");
   else {
     const ch = await client.channels.fetch(STAFF_CHANNEL_ID).catch((e) => { console.error(`[inbox] Can't see staff channel: ${e.message}`); return null; });
     if (ch) console.log(`[inbox] DM inbox ready: #${ch.name}`);
   }
+  if (WHOP_WEBHOOK_SECRET) {
+    startWhopServer();
+    if (!WHOP_API_KEY) console.warn("[whop] WHOP_API_KEY is not set: sales will count, but can't be matched to ad/organic joins.");
+  } else console.log("[whop] WHOP_WEBHOOK_SECRET is not set, so Whop payment tracking is off.");
 });
 
 client.login(DISCORD_TOKEN);
