@@ -8,7 +8,7 @@
 
 require("dotenv").config();
 const {
-  Client, GatewayIntentBits, Partials, ChannelType,
+  Client, Events, GatewayIntentBits, Partials, ChannelType,
   ActionRowBuilder, ButtonBuilder, ButtonStyle, EmbedBuilder,
 } = require("discord.js");
 
@@ -153,6 +153,12 @@ const OFFER_TEXT = {
   "day pass offer": `📤 **${DAYPASS_PRICE} day pass** sent`,
   "48h trial follow-up": "📤 **48h follow-up (2-day free trial)** sent",
 };
+async function inboxNote(line) {
+  if (!STAFF_CHANNEL_ID || process.env.INBOX_OFFER_LOG === "off") return;
+  const staff = await client.channels.fetch(STAFF_CHANNEL_ID).catch(() => null);
+  if (staff) await staff.send({ content: line, allowedMentions: { parse: [] } }).catch((e) => console.error(`[inbox] Couldn't post: ${e.message}`));
+}
+
 async function logOfferToInbox(member, label, delivered) {
   if (!STAFF_CHANNEL_ID || process.env.INBOX_OFFER_LOG === "off") return;
   const staff = await client.channels.fetch(STAFF_CHANNEL_ID).catch(() => null);
@@ -221,8 +227,16 @@ client.on("guildMemberAdd", async (member) => {
 
   setTimeout(async () => {
     const fresh = await member.fetch().catch(() => null);
-    if (!fresh) return;                                   // left already
-    if (hasAnyRole(fresh, PAID_ROLE_IDS)) return;         // already paying (monthly or weekly)
+    const src = fromAd ? "ad invite" : `organic join via ${usedCode || "unknown invite"}`;
+    if (!fresh) {                                         // left already
+      console.log(`[join] ${member.user.tag} left before the offer was sent`);
+      delete store[member.id]; saveStore();
+      return inboxNote(`🚶 ${member.user.username} left within 30s, no offer sent (${src})`);
+    }
+    if (hasAnyRole(fresh, PAID_ROLE_IDS)) {               // already paying (monthly or weekly)
+      console.log(`[join] ${member.user.tag} already has a paid role, no offer`);
+      return inboxNote(`✅ ${fresh} · ${fresh.user.username} joined already on a paid plan, no offer sent (${src})`);
+    }
 
     if (fromAd) {
       await sendOffer(fresh, trialMessage(fresh), "trial offer");
@@ -623,7 +637,7 @@ function startWhopServer() {
 
 /* ---------------- start ---------------- */
 
-client.once("ready", async () => {
+client.once(Events.ClientReady, async () => {
   for (const guild of client.guilds.cache.values()) await cacheInvites(guild);
   console.log(`Logged in as ${client.user.tag}`);
   console.log(`[store] ${Object.keys(store).length} members on record (${STORE_FILE})`);
