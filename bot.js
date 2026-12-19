@@ -17,7 +17,7 @@ const {
   PRICE_AFTER_TRIAL = "$175/month (Monthly) or $55/week (Weekly)",
   TRIAL_LABEL = "Monthly $175/mo · 2 Days Free",
   TRIAL_URL_2, TRIAL_LABEL_2 = "Weekly $55/wk · 2 Days Free",
-  AD_INVITE_CODE, PAID_ROLE_ID, WELCOME_CHANNEL_ID, STAFF_CHANNEL_ID,
+  AD_INVITE_CODE, PAID_ROLE_ID, WELCOME_CHANNEL_ID, STAFF_CHANNEL_ID, FREE_ROLE_ID,
   DAYPASS_URL, DAYPASS_PRICE = "$6.99", DAYPASS_REGULAR_PRICE = "$10", DAYPASS_ROLE_ID,
   TRIAL_FOLLOWUP_HOURS = "48",
   METRICS_CHANNEL_ID, REPORT_TIMEZONE = "America/Denver", REPORT_TIME = "23:55",
@@ -257,7 +257,37 @@ client.on("guildMemberAdd", async (member) => {
 });
 
 // Track day pass / plan purchases (Whop gives the role when they buy)
+/* ---------------- keep the free member role ---------------- */
+// Whop removes the free role when someone's day pass / weekly / monthly ends.
+// If anyone loses FREE_ROLE_ID, the bot gives it back a few seconds later.
+const FREE_ROLE_IDS = (FREE_ROLE_ID || "").split(",").map((x) => x.trim()).filter(Boolean);
+const restores = new Map(); // member id -> timestamps of recent restores (stops a tug-of-war with Whop)
+
+function keepFreeRole(before, after) {
+  for (const roleId of FREE_ROLE_IDS) {
+    if (!before.roles.cache.has(roleId) || after.roles.cache.has(roleId)) continue;
+    setTimeout(async () => {
+      const fresh = await after.guild.members.fetch(after.id).catch(() => null);
+      if (!fresh || fresh.roles.cache.has(roleId)) return;   // left the server, or already has it back
+      const recent = (restores.get(fresh.id) || []).filter((t) => Date.now() - t < 3600e3);
+      if (recent.length >= 3) {
+        return console.warn(`[free-role] ${fresh.user.tag} keeps losing the free role; stopped re-adding for an hour.`);
+      }
+      try {
+        await fresh.roles.add(roleId, "Free member role removed by Whop; restoring it");
+        restores.set(fresh.id, [...recent, Date.now()]);
+        bump("freeRoleRestored");
+        console.log(`[free-role] Gave the free role back to ${fresh.user.tag}`);
+      } catch (e) {
+        console.error(`[free-role] Couldn't give the free role back to ${fresh.user.tag}: ${e.message}. ` +
+          "The bot needs Manage Roles, and its role must be ABOVE the free role in Server Settings -> Roles.");
+      }
+    }, 5_000);
+  }
+}
+
 client.on("guildMemberUpdate", (before, after) => {
+  keepFreeRole(before, after);
   const gained = (id) => id && !before.roles.cache.has(id) && after.roles.cache.has(id);
   const r = store[after.id];
   const origin = !r ? "Other" : (r.offers || []).includes("trial-followup") ? "Followup" : r.source === "ad" ? "Ad" : "Organic";
@@ -650,7 +680,13 @@ client.on(Events.Error, (e) => console.error("[gateway] Error:", e.message));
 process.on("unhandledRejection", (e) => console.error("[error]", e?.message || e));
 
 client.once(Events.ClientReady, async () => {
-  for (const guild of client.guilds.cache.values()) await cacheInvites(guild);
+  for (const guild of client.guilds.cache.values()) {
+    await cacheInvites(guild);
+    // Load the member list so the bot can see which roles someone had before a change.
+    await guild.members.fetch().then((m) => console.log(`[members] Loaded ${m.size} members in ${guild.name}`))
+      .catch((e) => console.warn(`[members] Couldn't load the member list: ${e.message}`));
+  }
+  if (FREE_ROLE_IDS.length) console.log(`[free-role] Keeping the free role on everyone (${FREE_ROLE_IDS.join(", ")})`);
   console.log(`Logged in as ${client.user.tag}`);
   console.log(`[store] ${Object.keys(store).length} members on record (${STORE_FILE})`);
   if (AD_INVITE_CODE && !DAYPASS_URL) console.warn("[setup] DAYPASS_URL is not set: organic joins won't get the day pass offer.");
