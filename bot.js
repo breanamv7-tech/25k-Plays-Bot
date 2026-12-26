@@ -570,13 +570,18 @@ function kindOf(productId, planId, amount) {
 
 // Uses WHOP_API_KEY (Railway variable only) to find the member's Discord ID, so a sale can be
 // matched to "joined from ads" / "48h follow-up" / "organic".
+let lastLookupError = "";
 async function whopMembership(membershipId) {
   if (!WHOP_API_KEY || !membershipId) return null;
   try {
     const res = await fetch(`https://api.whop.com/api/v1/memberships/${encodeURIComponent(membershipId)}`, {
       headers: { Authorization: `Bearer ${WHOP_API_KEY}`, "Api-Version-Date": "2026-12-14" },
     });
-    if (!res.ok) { console.error(`[whop] Membership lookup failed: HTTP ${res.status}`); return null; }
+    if (!res.ok) {
+      lastLookupError = `HTTP ${res.status}${res.status === 403 ? ", API key needs member:basic:read" : res.status === 401 ? ", API key is wrong or deleted" : ""}`;
+      console.error(`[whop] Membership lookup failed: ${lastLookupError} ${(await res.text().catch(() => "")).slice(0, 200)}`);
+      return null;
+    }
     return await res.json();
   } catch (e) { console.error("[whop] Membership lookup failed:", e.message); return null; }
 }
@@ -713,7 +718,7 @@ function winbackMessage(user, recoveryUrl) {
 // Returns "sent", or why it was skipped.
 async function sendWinback(membershipId, recoveryUrl, dryRun = false) {
   const membership = await whopMembership(membershipId);
-  if (!membership) return "lookup failed";
+  if (!membership) return `lookup failed (${lastLookupError || "network error"})`;
   if (["active", "trialing", "completed"].includes(membership.status)) return "paid again";
   const discordId = discordIdOf(membership);
   if (!discordId) return "no Discord linked";
