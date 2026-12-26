@@ -25,6 +25,9 @@ const {
   WHOP_WEBHOOK_SECRET, WHOP_API_KEY, WHOP_ALERTS = "on",
   WHOP_MONTHLY_IDS, WHOP_WEEKLY_IDS, WHOP_DAYPASS_IDS,
   PORT = "3000",
+  WINBACK_URL = "https://whop.com/c/weekly-pass-world-cup/discordwiinback",
+  WINBACK_CODE = "DISCORD20", WINBACK_PRICE = "$35", WINBACK_REGULAR_PRICE = "$55", WINBACK_DELAY_HOURS = "2",
+  WINBACK_AUTO = "on", WINBACK_IDS,
 } = process.env;
 
 const fs = require("fs");
@@ -356,7 +359,8 @@ function buildReport(title, m) {
     .setTitle(title)
     .addFields(
       { name: "👋 Joins", value:
-        `Ads: **${g("joinsAd")}**\nOrganic: **${g("joinsOrganic")}**`, inline: true },
+        `Ads: **${g("joinsAd")}**\nOrganic: **${g("joinsOrganic")}**` +
+        (FREE_ROLE_IDS.length ? `\nFree role given back: ${g("freeRoleRestored")}` : ""), inline: true },
       { name: "📤 Offers sent", value:
         `Trial (ads): **${g("trialSent")}**\nDay pass: **${g("daypassSent")}**\n48h trial follow-up: **${g("followupSent")}**\nDMs closed: ${g("dmsClosed")}`, inline: true },
       { name: "💬 Conversations", value:
@@ -381,7 +385,9 @@ function buildReport(title, m) {
         `From ads: ${g("paidFromAd")} · Follow-up: ${g("paidFromFollowup")}\nOrganic: ${g("paidFromOrganic")} · Unmatched: ${g("paidFromOther")}\n` +
         `Renewals: ${g("renewals")} · Day pass charges: ${g("paidDaypass")}`, inline: true },
       { name: "⚠️ Churn (Whop)", value:
-        `Failed payments: **${g("failed")}** (${usd(g("failedCents"))})\nTrial cancels: **${g("trialCancels")}**\nPaid cancels: ${g("paidCancels")}\nMemberships ended: ${g("ended")}`, inline: true },
+        `Failed payments: **${g("failed")}** (${usd(g("failedCents"))})\n` +
+        (WINBACK_URL ? `Win-back DMs: ${g("winbackSent")} · Won back: **${g("winbackBought")}**\n` : "") +
+        `Trial cancels: **${g("trialCancels")}**\nPaid cancels: ${g("paidCancels")}\nMemberships ended: ${g("ended")}`, inline: true },
     );
   }
   return e.setFooter({ text: WHOP_WEBHOOK_SECRET
@@ -471,7 +477,10 @@ client.on("messageCreate", async (msg) => {
     if (cmd === "!yesterday") { const k = dayKey(Date.now() - day); return postReport(METRICS_CHANNEL_ID, `📊 Yesterday · ${k}`, metrics.days[k] || {}); }
     if (cmd === "!week") return postReport(METRICS_CHANNEL_ID, "📊 Last 7 days", sumDays(lastNDays(7)));
     if (cmd === "!month") return postReport(METRICS_CHANNEL_ID, "📊 Last 30 days", sumDays(lastNDays(30)));
-    if (cmd === "!help") return msg.reply("Commands: `!today` `!yesterday` `!week` `!month`. The daily report posts automatically at " + REPORT_TIME + " (" + REPORT_TIMEZONE + ").");
+    // !winback [days]  = preview,  !winback send [days] = send. Days defaults to 14.
+    const wb = cmd.match(/^!winback(\s+send)?(?:\s+(\d+))?$/);
+    if (wb) return winbackCommand(msg, !!wb[1], Math.min(Math.max(Number(wb[2] || 14), 1), 60));
+    if (cmd === "!help") return msg.reply("Commands: `!today` `!yesterday` `!week` `!month`" + (WINBACK_URL ? " `!winback 2` (preview, last 2 days) `!winback send 2`" : "") + ". The daily report posts automatically at " + REPORT_TIME + " (" + REPORT_TIMEZONE + ").");
   }
 
   // Member -> bot DM: copy it into their staff thread
@@ -600,7 +609,10 @@ async function handleWhopEvent(ev) {
     const amount = dollars(d.usd_total) || dollars(d.total) || dollars(d.final_amount) || dollars(d.subtotal);
     if (amount <= 0) return; // $0 trial checkouts aren't revenue
     const cents = Math.round(amount * 100);
-    const kind = kindOf(productId, planId, amount);
+    const isWinback = WINBACK_URL && (idList(WINBACK_IDS).some((x) => x === productId || x === planId) ||
+      (!WINBACK_IDS && Math.abs(amount - dollars(WINBACK_PRICE.replace(/[^0-9.]/g, ""))) < 0.01));
+    if (isWinback) bump("winbackBought");
+    const kind = isWinback ? "Weekly" : kindOf(productId, planId, amount);
     bump("revCents", cents);
     bump(`rev${kind}Cents`, cents);
     if (kind === "Daypass") { bump("paidDaypass"); saveWhop(); return; }
@@ -626,6 +638,11 @@ async function handleWhopEvent(ev) {
     bump("failed");
     bump("failedCents", Math.round(amount * 100));
     const reason = d.failure_message || d.decline_code || "no reason given";
+    if (WINBACK_URL && WINBACK_AUTO !== "off" && membershipId) {
+      whop.winbackPending ||= {};
+      whop.winbackPending[membershipId] ||= { due: Date.now() + Number(WINBACK_DELAY_HOURS) * 3600e3, recovery: d.recovery_url || null };
+      saveWhop();
+    }
     await whopAlert(`⚠️ **Payment failed:** ${usd(Math.round(amount * 100))} (${reason})${d.user?.username ? ` · Whop user ${d.user.username}` : ""}`);
   }
 
@@ -670,6 +687,110 @@ function startWhopServer() {
   server.listen(Number(PORT), () => console.log(`[whop] Listening for Whop webhooks on port ${PORT} at /whop/webhook`));
 }
 
+/* ---------------- win-back DMs for failed payments ---------------- */
+// After a payment fails, the member gets a discounted weekly pass offer (plus a link to fix their card
+// when Whop provides one). Skipped if they've paid again since, already got one in the last 30 days,
+// or aren't in the server.
+
+function winbackMessage(user, recoveryUrl) {
+  const embed = new EmbedBuilder()
+    .setColor(0x22b866)
+    .setTitle("Your J25k Picks payment didn't go through")
+    .setDescription(
+      `Hey ${user.username}, looks like your last payment didn't go through, so your access ended.\n\n` +
+      `If you want back in, here's **$20 off the weekly pass: ${WINBACK_PRICE}** (normally ~~${WINBACK_REGULAR_PRICE}~~).\n\n` +
+      (WINBACK_CODE ? `🎟️ Use code **${WINBACK_CODE}** at checkout.\n\n` : "") +
+      `• Every pick with the reasoning and unit size\n• Access to the private member channels\n\n` +
+      `Questions? Just reply to this message.`
+    );
+  const row = new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setStyle(ButtonStyle.Link).setURL(WINBACK_URL).setLabel(WINBACK_CODE ? `Weekly pass · code ${WINBACK_CODE}` : `Weekly pass ${WINBACK_PRICE} (reg. ${WINBACK_REGULAR_PRICE})`)
+  );
+  if (recoveryUrl) row.addComponents(new ButtonBuilder().setStyle(ButtonStyle.Link).setURL(recoveryUrl).setLabel("Update payment method"));
+  return { embeds: [embed], components: [row] };
+}
+
+// Returns "sent", or why it was skipped.
+async function sendWinback(membershipId, recoveryUrl, dryRun = false) {
+  const membership = await whopMembership(membershipId);
+  if (!membership) return "lookup failed";
+  if (["active", "trialing", "completed"].includes(membership.status)) return "paid again";
+  const discordId = discordIdOf(membership);
+  if (!discordId) return "no Discord linked";
+  whop.winbackSent ||= {};
+  if (Date.now() - (whop.winbackSent[discordId] || 0) < 30 * 86400e3) return "already sent";
+  let inServer = false;
+  for (const g of client.guilds.cache.values()) if (await g.members.fetch(discordId).catch(() => null)) inServer = true;
+  if (!inServer) return "not in server";
+  if (dryRun) return "would send";
+  const user = await client.users.fetch(discordId).catch(() => null);
+  if (!user) return "not in server";
+  try {
+    await user.send(winbackMessage(user, recoveryUrl));
+  } catch {
+    await inboxNote(`🔒 <@${discordId}> · ${user.username} has DMs off, so the win-back offer wasn't delivered`);
+    return "DMs off";
+  }
+  whop.winbackSent[discordId] = Date.now(); saveWhop();
+  bump("winbackSent");
+  console.log(`[winback] Sent to ${user.tag}`);
+  await inboxNote(`📤 **Win-back ${WINBACK_PRICE} weekly** sent to <@${discordId}> · ${user.username} (failed payment)`);
+  return "sent";
+}
+
+async function runWinbacks() {
+  const pending = whop.winbackPending || {};
+  for (const [membershipId, p] of Object.entries(pending)) {
+    if (Date.now() < p.due) continue;
+    delete pending[membershipId]; saveWhop();
+    const result = await sendWinback(membershipId, p.recovery).catch((e) => `error: ${e.message}`);
+    if (result !== "sent") console.log(`[winback] Skipped ${membershipId}: ${result}`);
+  }
+}
+
+// Failed payments from the last N days, one per membership (Whop API: GET /payments?substatuses=failed)
+async function recentFailedMemberships(days) {
+  const since = new Date(Date.now() - days * 86400e3).toISOString();
+  const ids = new Set();
+  let after = null;
+  for (let page = 0; page < 20; page++) {
+    const q = new URLSearchParams({ substatuses: "failed", created_after: since, first: "100" });
+    if (after) q.set("after", after);
+    const res = await fetch(`https://api.whop.com/api/v1/payments?${q}`, {
+      headers: { Authorization: `Bearer ${WHOP_API_KEY}`, "Api-Version-Date": "2026-12-14" },
+    });
+    if (!res.ok) throw new Error(`Whop said HTTP ${res.status}${res.status === 403 ? " (the API key needs payment:basic:read)" : ""}`);
+    const body = await res.json();
+    for (const pay of body.data || []) { const m = pay.membership_id || pay.membership?.id; if (m) ids.add(m); }
+    if (!body.page_info?.has_next_page) break;
+    after = body.page_info.end_cursor;
+  }
+  return [...ids];
+}
+
+let winbackRunning = false;
+async function winbackCommand(msg, send, days = 14) {
+  if (!WINBACK_URL) return msg.reply("Set `WINBACK_URL` in Railway first.");
+  if (!WHOP_API_KEY) return msg.reply("Set `WHOP_API_KEY` in Railway first.");
+  if (winbackRunning) return msg.reply("Already running, give it a minute.");
+  winbackRunning = true;
+  try {
+    await msg.reply(`Checking failed payments from the last ${days} days...`);
+    const memberships = await recentFailedMemberships(days);
+    const tally = {};
+    for (const m of memberships) {
+      const r = await sendWinback(m, null, !send).catch((e) => `error: ${e.message}`);
+      tally[r] = (tally[r] || 0) + 1;
+      if (send) await new Promise((r2) => setTimeout(r2, 1500)); // go slow so Discord doesn't flag the bot
+    }
+    const lines = Object.entries(tally).map(([k, v]) => `${k}: **${v}**`).join("\n") || "No failed payments found.";
+    await msg.reply(`${send ? "📤 Win-back results" : "👀 Preview (nothing sent yet)"} for ${memberships.length} failed memberships:\n${lines}` +
+      (send ? "" : `\n\nType \`!winback send ${days}\` to send it to everyone marked **would send**.`));
+  } catch (e) {
+    await msg.reply(`Couldn't check Whop: ${e.message}`);
+  } finally { winbackRunning = false; }
+}
+
 /* ---------------- start ---------------- */
 
 // Connection health, so the logs show if Discord drops the bot.
@@ -693,6 +814,7 @@ client.once(Events.ClientReady, async () => {
   if (AD_INVITE_CODE && !DAYPASS_ROLE_ID) console.warn("[setup] DAYPASS_ROLE_ID is not set: the bot can't tell who bought a day pass.");
   runFollowUps();
   setInterval(runFollowUps, 10 * 60 * 1000);
+  if (WINBACK_URL) { setInterval(runWinbacks, 10 * 60 * 1000); console.log(`[winback] On: ${WINBACK_PRICE} weekly offer ${WINBACK_DELAY_HOURS}h after a failed payment${WINBACK_AUTO === "off" ? " (automatic DMs off, !winback only)" : ""}`); }
   if (METRICS_CHANNEL_ID) {
     console.log(`[metrics] Daily report at ${REPORT_TIME} ${REPORT_TIMEZONE}. Type !today in the metrics channel any time.`);
     setInterval(maybeDailyReport, 60 * 1000);
