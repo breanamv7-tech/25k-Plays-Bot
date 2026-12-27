@@ -643,9 +643,10 @@ async function handleWhopEvent(ev) {
     bump("failed");
     bump("failedCents", Math.round(amount * 100));
     const reason = d.failure_message || d.decline_code || "no reason given";
-    if (WINBACK_URL && WINBACK_AUTO !== "off" && membershipId) {
+    if (WINBACK_URL && WINBACK_AUTO !== "off" && (membershipId || d.user?.id)) {
       whop.winbackPending ||= {};
-      whop.winbackPending[membershipId] ||= { due: Date.now() + Number(WINBACK_DELAY_HOURS) * 3600e3, recovery: d.recovery_url || null };
+      whop.winbackPending[d.user?.id || membershipId] ||= { due: Date.now() + Number(WINBACK_DELAY_HOURS) * 3600e3, recovery: d.recovery_url || null,
+        membershipId, userId: d.user?.id || null, failedAt: d.created_at || new Date().toISOString() };
       saveWhop();
     }
     await whopAlert(`⚠️ **Payment failed:** ${usd(Math.round(amount * 100))} (${reason})${d.user?.username ? ` · Whop user ${d.user.username}` : ""}`);
@@ -715,13 +716,38 @@ function winbackMessage(user, recoveryUrl) {
   return { embeds: [embed], components: [row] };
 }
 
-// Returns "sent", or why it was skipped.
-async function sendWinback(membershipId, recoveryUrl, dryRun = false) {
-  const membership = await whopMembership(membershipId);
-  if (!membership) return `lookup failed (${lastLookupError || "network error"})`;
-  if (["active", "trialing", "completed"].includes(membership.status)) return "paid again";
-  const discordId = discordIdOf(membership);
-  if (!discordId) return "no Discord linked";
+async function whopGet(pathAndQuery) {
+  const res = await fetch(`https://api.whop.com/api/v1${pathAndQuery}`, {
+    headers: { Authorization: `Bearer ${WHOP_API_KEY}`, "Api-Version-Date": "2026-12-14" },
+  });
+  if (!res.ok) throw new Error(`Whop said HTTP ${res.status}${res.status === 403 ? " (API key is missing a permission)" : ""}`);
+  return res.json();
+}
+
+// Finds the buyer's Discord ID from any of their memberships with this business.
+async function discordFromUser(userId) {
+  if (!userId) return null;
+  const body = await whopGet(`/memberships?${new URLSearchParams({ user_id: userId, first: "50" })}`).catch((e) => {
+    console.error(`[winback] Couldn't list memberships for ${userId}: ${e.message}`); return null;
+  });
+  for (const m of body?.data || []) { const id = discordIdOf(m); if (id) return id; }
+  return null;
+}
+
+// Did this buyer pay successfully after the failure? (fixed their card or bought again)
+async function paidSince(userId, sinceIso) {
+  if (!userId || !sinceIso) return false;
+  const body = await whopGet(`/payments?${new URLSearchParams({ user_id: userId, substatuses: "succeeded", created_after: sinceIso, first: "10" })}`).catch(() => null);
+  return (body?.data || []).some((p) => (dollars(p.usd_total) || dollars(p.total)) > 0);
+}
+
+// f = { membershipId, userId, failedAt, recovery }. Returns "sent", or why it was skipped.
+async function sendWinback(f, dryRun = false) {
+  const membership = f.membershipId ? await whopMembership(f.membershipId) : null;
+  if (membership && ["active", "trialing", "completed"].includes(membership.status)) return "paid again";
+  if (await paidSince(f.userId, f.failedAt)) return "paid again";
+  const discordId = discordIdOf(membership) || await discordFromUser(f.userId || membership?.user_id || membership?.user?.id);
+  if (!discordId) return "no Discord linked in Whop";
   whop.winbackSent ||= {};
   if (Date.now() - (whop.winbackSent[discordId] || 0) < 30 * 86400e3) return "already sent";
   let inServer = false;
@@ -731,7 +757,7 @@ async function sendWinback(membershipId, recoveryUrl, dryRun = false) {
   const user = await client.users.fetch(discordId).catch(() => null);
   if (!user) return "not in server";
   try {
-    await user.send(winbackMessage(user, recoveryUrl));
+    await user.send(winbackMessage(user, f.recovery));
   } catch {
     await inboxNote(`🔒 <@${discordId}> · ${user.username} has DMs off, so the win-back offer wasn't delivered`);
     return "DMs off";
@@ -745,32 +771,36 @@ async function sendWinback(membershipId, recoveryUrl, dryRun = false) {
 
 async function runWinbacks() {
   const pending = whop.winbackPending || {};
-  for (const [membershipId, p] of Object.entries(pending)) {
+  for (const [key, p] of Object.entries(pending)) {
     if (Date.now() < p.due) continue;
-    delete pending[membershipId]; saveWhop();
-    const result = await sendWinback(membershipId, p.recovery).catch((e) => `error: ${e.message}`);
-    if (result !== "sent") console.log(`[winback] Skipped ${membershipId}: ${result}`);
+    delete pending[key]; saveWhop();
+    const result = await sendWinback({ membershipId: p.membershipId || key, userId: p.userId, failedAt: p.failedAt, recovery: p.recovery })
+      .catch((e) => `error: ${e.message}`);
+    if (result !== "sent") console.log(`[winback] Skipped ${key}: ${result}`);
   }
 }
 
-// Failed payments from the last N days, one per membership (Whop API: GET /payments?substatuses=failed)
-async function recentFailedMemberships(days) {
+// Failed payments from the last N days, one entry per buyer (Whop API: GET /payments?substatuses=failed)
+async function recentFailures(days) {
   const since = new Date(Date.now() - days * 86400e3).toISOString();
-  const ids = new Set();
+  const byBuyer = new Map();
   let after = null;
   for (let page = 0; page < 20; page++) {
     const q = new URLSearchParams({ substatuses: "failed", created_after: since, first: "100" });
     if (after) q.set("after", after);
-    const res = await fetch(`https://api.whop.com/api/v1/payments?${q}`, {
-      headers: { Authorization: `Bearer ${WHOP_API_KEY}`, "Api-Version-Date": "2026-12-14" },
-    });
-    if (!res.ok) throw new Error(`Whop said HTTP ${res.status}${res.status === 403 ? " (the API key needs payment:basic:read)" : ""}`);
-    const body = await res.json();
-    for (const pay of body.data || []) { const m = pay.membership_id || pay.membership?.id; if (m) ids.add(m); }
+    const body = await whopGet(`/payments?${q}`);
+    for (const pay of body.data || []) {
+      const userId = pay.user?.id || pay.user_id || null;
+      const membershipId = pay.membership_id || pay.membership?.id || null;
+      const key = userId || membershipId || pay.id;
+      const failedAt = pay.created_at || since;
+      const prev = byBuyer.get(key);
+      if (!prev || failedAt > prev.failedAt) byBuyer.set(key, { membershipId, userId, failedAt, recovery: null }); // keep their latest failure
+    }
     if (!body.page_info?.has_next_page) break;
     after = body.page_info.end_cursor;
   }
-  return [...ids];
+  return [...byBuyer.values()];
 }
 
 let winbackRunning = false;
@@ -781,15 +811,15 @@ async function winbackCommand(msg, send, days = 14) {
   winbackRunning = true;
   try {
     await msg.reply(`Checking failed payments from the last ${days} days...`);
-    const memberships = await recentFailedMemberships(days);
+    const failures = await recentFailures(days);
     const tally = {};
-    for (const m of memberships) {
-      const r = await sendWinback(m, null, !send).catch((e) => `error: ${e.message}`);
+    for (const f of failures) {
+      const r = await sendWinback(f, !send).catch((e) => `error: ${e.message}`);
       tally[r] = (tally[r] || 0) + 1;
       if (send) await new Promise((r2) => setTimeout(r2, 1500)); // go slow so Discord doesn't flag the bot
     }
     const lines = Object.entries(tally).map(([k, v]) => `${k}: **${v}**`).join("\n") || "No failed payments found.";
-    await msg.reply(`${send ? "📤 Win-back results" : "👀 Preview (nothing sent yet)"} for ${memberships.length} failed memberships:\n${lines}` +
+    await msg.reply(`${send ? "📤 Win-back results" : "👀 Preview (nothing sent yet)"} for ${failures.length} people with failed payments:\n${lines}` +
       (send ? "" : `\n\nType \`!winback send ${days}\` to send it to everyone marked **would send**.`));
   } catch (e) {
     await msg.reply(`Couldn't check Whop: ${e.message}`);
